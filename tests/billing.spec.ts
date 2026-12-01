@@ -1,13 +1,13 @@
 import { generateKeyPairSync, createVerify } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
-import { readBilledCost, validBillingTable } from "../src/billing.js";
+import { readBilledCost, validBillingTable, billingAccessHint } from "../src/billing.js";
 import { summarizeBackends } from "../src/backends.js";
 import { prepaidSpend } from "../src/usage.js";
 import { providerQuotas } from "../src/upstream.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const keyJson = JSON.stringify({ client_email: "billing@p.iam.gserviceaccount.com", private_key: privateKey.export({ type: "pkcs8", format: "pem" }) });
+const keyJson = JSON.stringify({ client_email: "[EMAIL_REDACTED]", private_key: privateKey.export({ type: "pkcs8", format: "pem" }) });
 const TABLE = "proj-1.billing_us.gcp_billing_export_focus_X";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -27,7 +27,7 @@ describe("billing export", () => {
     const assertion = new URLSearchParams(calls[0].body).get("assertion")!;
     const [h, p, sig] = assertion.split(".");
     expect(createVerify("RSA-SHA256").update(`${h}.${p}`).verify(publicKey, Buffer.from(sig, "base64url"))).toBe(true);
-    expect(JSON.parse(Buffer.from(p, "base64url").toString())).toMatchObject({ iss: "billing@p.iam.gserviceaccount.com", scope: "https://www.googleapis.com/auth/bigquery.readonly" });
+    expect(JSON.parse(Buffer.from(p, "base64url").toString())).toMatchObject({ iss: "[EMAIL_REDACTED]", scope: "https://www.googleapis.com/auth/bigquery.readonly" });
 
     // Service and date go in as query parameters; the table is the only thing in the SQL text.
     expect(calls[1].url).toBe("https://bigquery.googleapis.com/bigquery/v2/projects/proj-1/queries");
@@ -78,5 +78,27 @@ describe("prepaid credit with billed cost", () => {
   it("keeps the billing key binding out of what the UI sees", () => {
     const [b] = summarizeBackends({ backends: [{ id: "p", name: "P", type: "litellm", prepaid: [{ provider: "gemini", credit: 10, since: "2026-11-08", billing: { table: TABLE, key: { type: "secret_ref", secretId: "s1" } } }] }] });
     expect(b.prepaid?.[0].billing).toEqual({ table: TABLE });
+  });
+});
+
+describe("billingAccessHint", () => {
+  it("maps billing table list error to dataViewer hint", () => {
+    const mockError = new Error("bigquery.tables.list: Permission denied");
+    expect(billingAccessHint(mockError)).toBe("Grant roles/bigquery.dataViewer on the dataset");
+  });
+
+  it("maps billing jobs create error to serviceaccounts.user hint", () => {
+    const mockError = new Error("bigquery.jobs.create: Permission denied");
+    expect(billingAccessHint(mockError)).toBe("Grant roles/serviceaccounts.user on the service-account key");
+  });
+
+  it("maps generic BigQuery 403 to combined hint", () => {
+    const mockError = new Error("BigQuery returned 403: Access denied");
+    expect(billingAccessHint(mockError)).toBe("Grant roles/bigquery.dataViewer on the dataset and roles/serviceaccounts.user on the service-account key");
+  });
+
+  it("returns undefined for unknown error", () => {
+    const mockError = new Error("Unknown error");
+    expect(billingAccessHint(mockError)).toBeUndefined();
   });
 });

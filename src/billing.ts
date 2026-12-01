@@ -82,3 +82,23 @@ export const readBilledCost = async (
   if (!Number.isFinite(ms)) return undefined;
   return { amount: Number(billed) || 0, through: new Date(ms).toISOString() };
 };
+
+// Maps an error from readBilledCost to the exact missing IAM role, so a "Check billing access" button
+// can tell the user what to grant instead of showing Google's raw error.
+// - bigquery.tables.list denied   -> roles/bigquery.dataViewer on the dataset
+// - bigquery.jobs.create denied   -> roles/serviceaccounts.user on the service-account key
+// - generic BigQuery 403          -> both roles
+// - anything else                 -> undefined
+export const billingAccessHint = (err: unknown): string | undefined => {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (/bigquery\.tables\.list/i.test(msg)) {
+    return `Grant roles/bigquery.dataViewer on the dataset`;
+  }
+  if (/bigquery\.jobs\.create/i.test(msg)) {
+    return `Grant roles/serviceaccounts.user on the service-account key`;
+  }
+  if (/BigQuery returned 403/i.test(msg)) {
+    return `Grant roles/bigquery.dataViewer on the dataset and roles/serviceaccounts.user on the service-account key`;
+  }
+  return undefined;
+};
