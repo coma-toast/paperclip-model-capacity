@@ -6,6 +6,7 @@ import type { InspectHostResult } from "../api.js";
 import { APIS, addPrefix, apiInfo, backendFromConnection, frontsEngines, hasEndpoint, stripPrefix, type ApiKind } from "../apis.js";
 import { backendForModel, backendPrefix, type Backend, type BackendSummary } from "../backends.js";
 import { VIRTUAL_MODEL_PREFIX, virtualModel } from "../constants.js";
+import type { PrepaidBilling } from "../billing.js";
 import type { ListModelsResult } from "../models.js";
 import type { InspectResult } from "../probes/inspect.js";
 import { patternMatches } from "../scheduler/match.js";
@@ -159,6 +160,7 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
   companyId: string; initial?: BackendSummary; taken: BackendSummary[]; onClose: () => void; onSaved: () => void;
 }) => {
   const test = usePluginAction("test-backend");
+  const inspect = usePluginAction("inspect-backend");
   const [draft, setDraft] = useState<Omit<Backend, "key">>(initial ? (({ hasKey: _h, ...rest }) => rest)(initial) : { id: "", name: "", type: "litellm" });
   const [key, setKey] = useState("");
   // A key taken from a Paperclip connection: the backend binds the connection's own secret.
@@ -181,8 +183,17 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
   };
   const [advanced, setAdvanced] = useState(Boolean(initial?.header || initial?.scheme !== undefined));
   const [result, setResult] = useState<{ models?: ListModelsResult; server?: InspectResult; error?: string } | null>(null);
-  const [busy, setBusy] = useState<"" | "test" | "save">("");
+  const [busy, setBusy] = useState<"" | "test" | "save" | "billing">("");
   const [problem, setProblem] = useState<string>();
+  // Prepaid credit top-up: a plain number saved as a company secret.
+  const [prepaidCredit, setPrepaidCredit] = useState("");
+  // BigQuery billing config fields.
+  const [billingProject, setBillingProject] = useState("");
+  const [billingDataset, setBillingDataset] = useState("");
+  const [billingTable, setBillingTable] = useState("");
+  const [billingServiceAccount, setBillingServiceAccount] = useState("");
+  const [billingPermission, setBillingPermission] = useState<{ ok: boolean; error?: string } | null>(null);
+  const [billingChecking, setBillingChecking] = useState(false);
   const info = apiInfo(draft.type);
   const set = (patch: Partial<Omit<Backend, "key">>) => { setDraft({ ...draft, ...patch }); setResult(null); };
   const needsAddress = !info.defaultBaseUrl && hasEndpoint(draft.type);
@@ -208,9 +219,16 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
       let id = initial?.id ?? slug(name);
       if (!initial) for (let n = 2; current.some((b) => b.id === id); n++) id = `${slug(name)}-${n}`;
       const previous = current.find((b) => b.id === id);
-      const keyBinding = key.trim()
+const keyBinding = key.trim()
         ? await createCompanySecret(companyId, `Model capacity: ${name} key (${new Date().toISOString().slice(0, 16)})`, key.trim())
         : connectionKey?.binding ?? previous?.key;
+      // Prepaid credit top-up: saved as a prepaid entry if provided.
+      const billingConfig = billingProject && billingDataset && billingTable
+        ? { key: undefined as unknown, table: `${billingProject}.${billingDataset}.${billingTable}`, service: billingServiceAccount || undefined, location: undefined }
+        : undefined;
+      const prepaid = prepaidCredit
+        ? [{ provider: "gemini", credit: Number(prepaidCredit), since: new Date().toISOString().split("T")[0], ...(billingConfig ? { billing: billingConfig } : {}) }]
+        : previous?.prepaid;
       const backend: Backend = {
         id, name, type: draft.type,
         // Stored explicitly (defaults included) so the host's config form shows them too.
@@ -224,7 +242,7 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
         ...(keyBinding ? { key: keyBinding } : {}),
         // Fields this form doesn't edit (set in the host's config form) stay as they were.
         ...(previous?.logsKey ? { logsKey: previous.logsKey } : {}),
-        ...(previous?.prepaid ? { prepaid: previous.prepaid } : {}),
+        ...(prepaid && prepaid.length > 0 ? { prepaid } : {}),
       };
       const backends = previous ? current.map((b) => (b.id === id ? backend : b)) : [...current, backend];
       await savePluginConfig(companyId, { ...config, backends });
@@ -236,6 +254,20 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
       setBusy("");
     }
   };
+
+  // Check BigQuery billing permission by hitting the host's inspect action.
+  const checkBilling = async () => {
+    setBillingChecking(true);
+    setBillingPermission(null);
+    try {
+      const r = (await inspect({ companyId, backendId: initial?.id || draft.id }).catch((e: Error) => ({ ok: false, error: e.message }))) as { ok: boolean; error?: string };
+      setBillingPermission(r.ok ? { ok: true } : { ok: false, error: r.error });
+    } catch (e) {
+      setBillingPermission({ ok: false, error: (e as Error).message });
+    } finally {
+      setBillingChecking(false);
+    }
+  };;
 
   return (
     <div role="dialog" aria-modal="true" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "flex-start", justifyContent: "center", zIndex: 1000, overflowY: "auto", padding: "48px 16px" }}>
@@ -283,6 +315,11 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
             </Field>
           )
         ) : null}
+        {hasEndpoint(draft.type) ? (
+          <Field label="Prepaid credit (USD)" hint="Top-up amount saved as a company secret. The plugin tracks usage against this balance.">
+            <input style={inputStyle} type="number" step="0.01" min={0} value={prepaidCredit} placeholder="e.g. 50.00" onChange={(e) => { setPrepaidCredit(e.target.value); setResult(null); }} />
+          </Field>
+        ) : null}
         <div style={{ display: "grid", gridTemplateColumns: info.group === "local" ? "2fr 1fr" : "1fr", gap: 12 }}>
           <Field label="Model name prefix" hint={`How agents start this backend's model names${info.defaultPrefix ? `; suggested ${info.defaultPrefix}` : ""}. Leave empty for full names.`}>
             <input style={{ ...inputStyle, fontFamily: "ui-monospace, monospace" }} value={draft.prefix ?? info.defaultPrefix} placeholder="none" onChange={(e) => set({ prefix: e.target.value })} />
@@ -321,6 +358,29 @@ const BackendForm = ({ companyId, initial, taken, onClose, onSaved }: {
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <Field label="Header" hint="Defaults to Authorization."><input style={inputStyle} value={draft.header ?? ""} placeholder="Authorization" onChange={(e) => set({ header: e.target.value })} /></Field>
             <Field label="Scheme" hint="Put before the key; empty for none."><input style={inputStyle} value={draft.scheme ?? "Bearer"} onChange={(e) => set({ scheme: e.target.value })} /></Field>
+          </div>
+        ) : null}
+        {info.group === "cloud" || info.group === "gateway" ? (
+          <div style={{ display: "grid", gap: 10, borderTop: "1px solid rgba(128,128,128,0.25)", paddingTop: 10 }}>
+            <strong style={{ fontSize: 14 }}>BigQuery billing</strong>
+            <Field label="Billing project ID" hint="The Google Cloud project that holds the billing account.">
+              <input style={inputStyle} value={billingProject} placeholder="my-project-123" onChange={(e) => { setBillingProject(e.target.value); setBillingPermission(null); }} />
+            </Field>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              <Field label="Billing dataset ID" hint="The dataset where billed usage rows are written.">
+                <input style={inputStyle} value={billingDataset} placeholder="billing_dataset" onChange={(e) => { setBillingDataset(e.target.value); setBillingPermission(null); }} />
+              </Field>
+              <Field label="Billing table ID" hint="The table holding billed rows, e.g. usage. The plugin only SELECTs from it.">
+                <input style={inputStyle} value={billingTable} placeholder="usage" onChange={(e) => { setBillingTable(e.target.value); setBillingPermission(null); }} />
+              </Field>
+            </div>
+            <Field label="Service account" hint="The agent's service account email that reads the billing table.">
+              <input style={inputStyle} value={billingServiceAccount} placeholder="agent@project.iam.gserviceaccount.com" onChange={(e) => { setBillingServiceAccount(e.target.value); setBillingPermission(null); }} />
+            </Field>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <Button onClick={() => void checkBilling()} disabled={billingChecking || !draft.id}>{billingChecking ? "Checking…" : "Check billing access"}</Button>
+              {billingPermission ? <span style={{ fontSize: 13 }}>{billingPermission.ok ? <Pill tone="ok">Billing access OK</Pill> : <span style={{ color: "#ef4444" }}>{billingPermission.error}</span>}</span> : null}
+            </div>
           </div>
         ) : null}
         {result ? (
@@ -428,6 +488,8 @@ const BackendsSection = ({ companyId, backends, pools, onChanged }: { companyId:
               <strong>{b.name}</strong>
               <Pill tone="ok">{info.label}</Pill>
               {b.hasKey ? <Pill>key saved</Pill> : null}
+              {b.prepaid && b.prepaid.length > 0 ? <Pill tone="warn">prepaid credit saved</Pill> : null}
+              {b.prepaid && b.prepaid.some((p) => p.billing) ? <Pill tone="info">billing configured</Pill> : null}
               <code style={MUTED}>{b.baseUrl || info.defaultBaseUrl || "no address"}</code>
               {backendPrefix(b) ? <span style={MUTED}>models {backendPrefix(b)}…</span> : null}
               <span style={{ flex: 1 }} />
@@ -921,7 +983,7 @@ const KindPoolCard = ({ pool, companyId, backends, uses, agents, saved, onAgents
                   </span>
                 ))}
               </span>
-            ) : null}
+) : null}
           </div>
         </>
       )}
